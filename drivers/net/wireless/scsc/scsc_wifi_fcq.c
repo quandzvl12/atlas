@@ -259,6 +259,87 @@ void scsc_wifi_fcq_unpause_queues(struct slsi_dev *sdev)
 	fcq_wake_all_queues(sdev);
 }
 
+/* Recover a data netdev queue that the netdev watchdog found stalled.
+ *
+ * Called from ndo_tx_timeout, i.e. timer context: must not sleep.
+ *
+ * A peer data queue is stopped only by the flow control code above and is
+ * woken only when the firmware confirms frames (qcod/scod/gcod go down).
+ * If the confirms for frames that were in flight during an event such as a
+ * roam never arrive, those credits leak and the queue stays stopped until
+ * the interface is reconnected. The watchdog only fires after several
+ * seconds without any transmission, so nothing legitimate can still be in
+ * flight for this queue: give its credits back and wake it. Counters are
+ * atomics and the receive path already clamps them at 0, so a late confirm
+ * can not underflow them.
+ */
+void scsc_wifi_fcq_recover_queue(struct net_device *dev, struct slsi_dev *sdev, unsigned int txqueue)
+{
+	struct peers_cache *pc_node, *next;
+	struct scsc_wifi_fcq_data_qset *qs;
+	struct scsc_wifi_fcq_q_header *q;
+	struct hip4_priv *hip;
+	int i, qcod;
+
+	if (!dev || !sdev || !sdev->hip4_inst.hip_priv)
+		return;
+	hip = sdev->hip4_inst.hip_priv;
+
+	spin_lock_bh(&peers_cache_lock);
+	list_for_each_entry_safe(pc_node, next, &peers_cache_list, list) {
+		if (pc_node->dev != dev || !pc_node->qs)
+			continue;
+		qs = pc_node->qs;
+		for (i = 0; i < SLSI_NETIF_Q_PER_PEER; i++) {
+			q = &qs->ac_q[i].head;
+			if (q->netif_queue_id != txqueue)
+				continue;
+
+			SLSI_ERR_NODEV("fcq stall: netq %u vif %d peer %d ac %d stopped %d pause %d | g %d/%d act %d | s %d/%d act %d | q %d/%d act %d\n",
+				       txqueue, pc_node->vif, pc_node->peer_index, i,
+				       __netif_subqueue_stopped(dev, txqueue), is_in_pause(sdev),
+				       atomic_read(&hip->gcod), atomic_read(&hip->gmod), atomic_read(&hip->gactive),
+				       atomic_read(&qs->scod), atomic_read(&qs->smod), atomic_read(&qs->active),
+				       atomic_read(&q->qcod), atomic_read(&q->qmod), atomic_read(&q->active));
+
+			/* Not stopped by flow control: the stall is elsewhere, only report it */
+			if (!__netif_subqueue_stopped(dev, txqueue) || is_in_pause(sdev))
+				goto out;
+
+			/* Release the credits this queue is holding in every domain */
+			qcod = atomic_read(&q->qcod);
+			if (qcod > 0) {
+				atomic_set(&q->qcod, 0);
+				if (atomic_sub_return(qcod, &qs->scod) < 0)
+					atomic_set(&qs->scod, 0);
+				if (atomic_sub_return(qcod, &hip->gcod) < 0)
+					atomic_set(&hip->gcod, 0);
+			}
+
+			if (atomic_read(&hip->gcod) < atomic_read(&hip->gmod)) {
+				hip->saturated = false;
+				atomic_set(&hip->gactive, 1);
+			}
+			if (atomic_read(&qs->scod) < atomic_read(&qs->smod)) {
+				qs->saturated = false;
+				atomic_set(&qs->active, 1);
+			}
+			q->saturated = false;
+			atomic_set(&q->active, 1);
+
+			if (is_gmod_active(sdev) && is_smod_active(qs)) {
+				netif_wake_subqueue(dev, txqueue);
+				fcq_netq_start_stop_sample(q, 1);
+				q->stats.netq_resumes++;
+				SLSI_ERR_NODEV("fcq stall: netq %u woken, released %d credits\n", txqueue, qcod);
+			}
+			goto out;
+		}
+	}
+out:
+	spin_unlock_bh(&peers_cache_lock);
+}
+
 #ifdef CONFIG_SCSC_WLAN_ARP_FLOW_CONTROL
 static inline void fcq_stop_arp_q_all_vif(struct slsi_dev *sdev)
 {

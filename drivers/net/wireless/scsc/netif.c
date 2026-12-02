@@ -515,6 +515,20 @@ static void slsi_net_tx_timeout(struct net_device *dev, unsigned int txqueue)
 static void slsi_net_tx_timeout(struct net_device *dev)
 #endif
 {
+	struct netdev_vif *ndev_vif = netdev_priv(dev);
+	unsigned int       q;
+
+	/* Try to recover every queue the watchdog considers stalled (same test
+	 * as dev_watchdog()). Done before the rate limit: it is cheap and must
+	 * run on every timeout, only the logging below is rate limited.
+	 */
+	for (q = 0; q < dev->real_num_tx_queues; q++) {
+		struct netdev_queue *txq = netdev_get_tx_queue(dev, q);
+
+		if (netif_xmit_stopped(txq) && time_after(jiffies, txq->trans_start + dev->watchdog_timeo))
+			scsc_wifi_fcq_recover_queue(dev, ndev_vif->sdev, q);
+	}
+
 	if (!net_ratelimit())
 		return;
 

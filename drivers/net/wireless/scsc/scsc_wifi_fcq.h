@@ -104,6 +104,7 @@ void scsc_wifi_unpause_arp_q_all_vif(struct slsi_dev *sdev);
 #endif
 
 void scsc_wifi_fcq_unpause_queues(struct slsi_dev *sdev);
+void scsc_wifi_fcq_recover_queue(struct net_device *dev, struct slsi_dev *sdev, unsigned int txqueue);
 
 int scsc_wifi_fcq_transmit_ctrl(struct net_device *dev, struct scsc_wifi_fcq_ctrl_q *queue);
 int scsc_wifi_fcq_receive_ctrl(struct net_device *dev, struct scsc_wifi_fcq_ctrl_q *queue);
