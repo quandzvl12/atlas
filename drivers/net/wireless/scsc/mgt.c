@@ -4784,6 +4784,38 @@ exit_with_vif:
 	return r;
 }
 
+/* UnifiRoamBtmApSelectDeltaFactor: how good a candidate AP has to score, relative to the AP we are
+ * connected to, to be eligible for a roam that the AP itself asked for with a BSS Transition
+ * Management request (802.11v). The firmware default is lenient: on a router that steers a phone
+ * from a strong 2.4 GHz link (-43 dBm) to a 5 GHz channel it measures at -68..-72 dBm, the roam is
+ * accepted and the link then falls apart. Valid range is 0..100 (the firmware limit). Any other
+ * value, including the default of 255, leaves the firmware default untouched. The value is applied
+ * on every connect, so it can be changed at runtime:
+ *   echo N > /sys/module/scsc_wlan/parameters/btm_select_delta   (then reconnect)
+ * The firmware value found before the write is logged to help pick N.
+ */
+static uint btm_select_delta = 255;
+module_param(btm_select_delta, uint, 0644);
+MODULE_PARM_DESC(btm_select_delta, "BTM roam candidate eligibility delta, 0-100; other values keep the firmware default");
+
+static void slsi_apply_btm_select_delta(struct slsi_dev *sdev, struct net_device *dev)
+{
+	int fw_value = -1;
+	int r;
+
+	if (slsi_get_mib_roam(sdev, SLSI_PSID_UNIFI_ROAM_BTM_AP_SELECT_DELTA_FACTOR, &fw_value) == 0)
+		SLSI_INFO(sdev, "BTM select delta: firmware value %d, requested %u\n", fw_value, btm_select_delta);
+
+	if (btm_select_delta > 100)
+		return;
+
+	r = slsi_set_mib_roam(sdev, dev, SLSI_PSID_UNIFI_ROAM_BTM_AP_SELECT_DELTA_FACTOR, btm_select_delta);
+	if (r)
+		SLSI_ERR(sdev, "BTM select delta: setting %u failed: %d\n", btm_select_delta, r);
+	else
+		SLSI_INFO(sdev, "BTM select delta: set to %u\n", btm_select_delta);
+}
+
 int slsi_set_boost(struct slsi_dev *sdev, struct net_device *dev)
 {
 	int error = 0;
@@ -4798,6 +4830,8 @@ int slsi_set_boost(struct slsi_dev *sdev, struct net_device *dev)
 	if (error)
 		SLSI_ERR(sdev, "Err setting boost value for 5g after adding vif . error = %d\n", error);
 	SLSI_MUTEX_UNLOCK(sdev->device_config_mutex);
+
+	slsi_apply_btm_select_delta(sdev, dev);
 	return error;
 }
 
