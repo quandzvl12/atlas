@@ -1081,7 +1081,7 @@ void slsi_tdls_move_packets(struct slsi_dev *sdev, struct net_device *dev,
  *    the available space and WAKING them up again when more free buffers
  *    would have arrived.
  */
-static netdev_tx_t slsi_net_hw_xmit(struct sk_buff *skb, struct net_device *dev)
+static netdev_tx_t slsi_net_hw_xmit_inner(struct sk_buff *skb, struct net_device *dev)
 {
 	struct netdev_vif *ndev_vif = netdev_priv(dev);
 	struct slsi_dev   *sdev = ndev_vif->sdev;
@@ -1333,6 +1333,115 @@ static int  slsi_set_mac_address(struct net_device *dev, void *addr)
 	if (SLSI_IS_VIF_INDEX_WLAN(ndev_vif))
 		sdev->initial_scan = true;
 	return 0;
+}
+
+/* ---- TX hand-off watch (diagnostic) -------------------------------------------------------------
+ * Game traffic stalls for seconds while the radio is fine: the qdisc in front of wlan0 fills up (fq
+ * flow_limit is 100 packets) and sendto() starts failing with ENOBUFS. The netdev watchdog never fires
+ * because no queue is stopped, and the kernel log stays silent.
+ * This records when slsi_net_hw_xmit() is entered and left, and by whom. Every 500 ms the qdisc of every
+ * TX queue is inspected; a queue holding SLSI_TXW_QLEN packets or more for three checks in a row is
+ * reported with:
+ *   - the driver state: inside xmit (and for how long) = blocked in the driver, or not inside xmit =
+ *     nobody is running the qdisc (the runner was not scheduled: CPU starvation / priority inversion)
+ *   - the stack of the task that is inside xmit, if there is one
+ * A single xmit call that takes SLSI_TXW_SLOW_MS or longer is reported when it returns.
+ */
+#define SLSI_TXW_MAXQ    128
+#define SLSI_TXW_QLEN    25
+#define SLSI_TXW_SLOW_MS 200
+
+static atomic64_t slsi_txw_in_ns = ATOMIC64_INIT(0);
+static atomic64_t slsi_txw_out_ns = ATOMIC64_INIT(0);
+static atomic_t slsi_txw_depth = ATOMIC_INIT(0);
+static pid_t slsi_txw_pid;
+static char slsi_txw_comm[TASK_COMM_LEN];
+static u8 slsi_txw_bad[SLSI_TXW_MAXQ];
+static unsigned long slsi_txw_last_report;
+static bool slsi_txw_started;
+
+static void slsi_txw_check(struct work_struct *work);
+static DECLARE_DELAYED_WORK(slsi_txw_work, slsi_txw_check);
+
+static void slsi_txw_check(struct work_struct *work)
+{
+	struct net_device *dev = dev_get_by_name(&init_net, "wlan0");
+
+	if (dev) {
+		int i, worst = -1;
+		int n = min_t(int, dev->num_tx_queues, SLSI_TXW_MAXQ);
+		unsigned int worst_qlen = 0;
+		bool report = false;
+
+		rcu_read_lock();
+		for (i = 0; i < n; i++) {
+			struct Qdisc *q = rcu_dereference(netdev_get_tx_queue(dev, i)->qdisc);
+			unsigned int qlen = q ? q->q.qlen : 0;
+
+			if (qlen >= SLSI_TXW_QLEN) {
+				if (slsi_txw_bad[i] < 255)
+					slsi_txw_bad[i]++;
+				if (slsi_txw_bad[i] == 3)
+					report = true;
+				if (qlen > worst_qlen) {
+					worst_qlen = qlen;
+					worst = i;
+				}
+			} else {
+				slsi_txw_bad[i] = 0;
+			}
+		}
+
+		if (report && worst >= 0 && time_after(jiffies, slsi_txw_last_report + 5 * HZ)) {
+			struct netdev_queue *txq = netdev_get_tx_queue(dev, worst);
+			struct Qdisc *q = rcu_dereference(txq->qdisc);
+			s64 now = ktime_get_ns();
+			int depth = atomic_read(&slsi_txw_depth);
+			pid_t pid = READ_ONCE(slsi_txw_pid);
+			struct task_struct *t;
+
+			slsi_txw_last_report = jiffies;
+			pr_err("slsi txq-watch: wlan0 txq%d qlen=%u drops=%u qdisc_running=%d xoff=%d state=0x%lx | xmit depth=%d since_enter=%lldms since_leave=%lldms last_xmit_task=%s[%d]\n",
+			       worst, worst_qlen, q ? q->qstats.drops : 0, q ? qdisc_is_running(q) : -1,
+			       netif_xmit_stopped(txq), txq->state, depth,
+			       (now - atomic64_read(&slsi_txw_in_ns)) / NSEC_PER_MSEC,
+			       (now - atomic64_read(&slsi_txw_out_ns)) / NSEC_PER_MSEC,
+			       slsi_txw_comm, pid);
+			if (depth > 0 && pid > 0) {
+				t = pid_task(find_vpid(pid), PIDTYPE_PID);
+				if (t)
+					sched_show_task(t);
+			}
+		}
+		rcu_read_unlock();
+		dev_put(dev);
+	}
+	schedule_delayed_work(&slsi_txw_work, HZ / 2);
+}
+
+static netdev_tx_t slsi_net_hw_xmit(struct sk_buff *skb, struct net_device *dev)
+{
+	netdev_tx_t r;
+	s64 t0 = ktime_get_ns();
+	s64 dur_ms;
+
+	if (unlikely(!slsi_txw_started)) {
+		slsi_txw_started = true;
+		schedule_delayed_work(&slsi_txw_work, 5 * HZ);
+	}
+	slsi_txw_pid = current->pid;
+	memcpy(slsi_txw_comm, current->comm, TASK_COMM_LEN);
+	atomic64_set(&slsi_txw_in_ns, t0);
+	atomic_inc(&slsi_txw_depth);
+	r = slsi_net_hw_xmit_inner(skb, dev);
+	atomic_dec(&slsi_txw_depth);
+	atomic64_set(&slsi_txw_out_ns, ktime_get_ns());
+
+	dur_ms = (atomic64_read(&slsi_txw_out_ns) - t0) / NSEC_PER_MSEC;
+	if (unlikely(dur_ms >= SLSI_TXW_SLOW_MS))
+		pr_err_ratelimited("slsi txq-watch: slsi_net_hw_xmit took %lldms (cpu=%d task=%s[%d])\n",
+				   dur_ms, raw_smp_processor_id(), current->comm, current->pid);
+	return r;
 }
 
 static const struct net_device_ops slsi_netdev_ops = {
