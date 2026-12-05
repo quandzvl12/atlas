@@ -138,8 +138,8 @@ jobs:
           mkdir -p kp
           curl -fsSL --retry 5 -o kp/kptools-linux "https://github.com/bmax121/KernelPatch/releases/download/${KP_TAG}/kptools-linux"
           curl -fsSL --retry 5 -o kp/kpimg-android "https://github.com/bmax121/KernelPatch/releases/download/${KP_TAG}/kpimg-android"
-          echo "7ae4eab801ee320464136f233c731aa5cc56d51bd8ede1d9cc386d6941f5925b  kp/kptools-linux" | sha256sum -c -
-          echo "db934487d162e7b60ce25c2acd6ed1deaf3ac14b0615d1f0626f204179064e5b  kp/kpimg-android" | sha256sum -c -
+          echo "65638dc320086feaff2978f894db2276c7ae7e07fc55f66e3706159f9c90b3fa  kp/kptools-linux" | sha256sum -c -
+          echo "80fa2b81bbd2aaff2decd26b09414aad293cf279c744e8b1d775e449b83b7ce0  kp/kpimg-android" | sha256sum -c -
           chmod +x kp/kptools-linux
 
           grep -E "^CONFIG_KALLSYMS(_ALL)?=" out/.config
