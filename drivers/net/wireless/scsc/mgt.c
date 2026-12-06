@@ -76,6 +76,16 @@
 #define FAPI_SCANMODE_LOW_LATENCY_2   0x0002
 #define FAPI_SCANMODE_LOW_LATENCY_3   0x0003
 
+/* Test switch: behave like a 2.4 GHz only device. The driver already has this mode for SKUs without 5 GHz
+ * (no 5 GHz band in the wiphy, so the phone never sees or joins a 5 GHz AP). Read when the WLAN service
+ * starts, so after changing it turn wifi off and on:
+ *   echo 1 > /sys/module/scsc_wlan/parameters/force_2g_only
+ * The firmware is also told to stay on 2.4 GHz and to roam only within the band (see below).
+ */
+static bool force_2g_only;
+module_param(force_2g_only, bool, 0644);
+MODULE_PARM_DESC(force_2g_only, "Pretend 5 GHz is not supported (test switch), applied at next wifi start");
+
 #define SLSI_ANTENNA_NOT_SET (0xff)
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
@@ -1755,6 +1765,10 @@ static int slsi_get_supported_channels(struct slsi_dev *sdev, struct slsi_mib_va
 			sdev->band_5g_supported = 1;
 			break;
 		}
+	}
+	if (force_2g_only && sdev->band_5g_supported) {
+		SLSI_INFO(sdev, "force_2g_only is set: 5 GHz band disabled\n");
+		sdev->band_5g_supported = 0;
 	}
 	for (i = 0; i < values[mib_index].u.octetValue.dataLength; i += 2) {
 		chan_start = values[mib_index].u.octetValue.data[i];
@@ -4816,6 +4830,58 @@ static void slsi_apply_btm_select_delta(struct slsi_dev *sdev, struct net_device
 		SLSI_INFO(sdev, "BTM select delta: set to %u\n", btm_select_delta);
 }
 
+/* Connected scans. By default the firmware visits all channels in one go: a 38 channel scan keeps the
+ * radio away from the home channel for about 7 seconds and everything in flight (game packets, pings) is
+ * lost for that long. LOW_LATENCY_3 makes the scan alternate between the home channel and the scan
+ * channels. scan_home_ms is the time spent on the home channel between two visits, scan_away_ms the time
+ * spent away. Both 0 (default) leaves the firmware default untouched. Applied on every connect, so it can
+ * be changed at runtime:
+ *   echo 40 > /sys/module/scsc_wlan/parameters/scan_home_ms
+ *   echo 40 > /sys/module/scsc_wlan/parameters/scan_away_ms     (then reconnect)
+ */
+static uint scan_home_ms;
+static uint scan_away_ms;
+module_param(scan_home_ms, uint, 0644);
+MODULE_PARM_DESC(scan_home_ms, "Home channel time between scan channel visits in ms, 0 = firmware default");
+module_param(scan_away_ms, uint, 0644);
+MODULE_PARM_DESC(scan_away_ms, "Time spent away from the home channel per scan visit in ms, 0 = firmware default");
+
+static void slsi_apply_scan_interleave(struct slsi_dev *sdev, struct net_device *dev)
+{
+	int r;
+
+	if (!scan_home_ms || !scan_away_ms)
+		return;
+
+	r = slsi_mlme_set_scan_mode_req(sdev, dev, FAPI_SCANMODE_LOW_LATENCY_3, sdev->max_channel_time,
+					scan_away_ms, scan_home_ms, sdev->max_channel_passive_time);
+	if (r)
+		SLSI_ERR(sdev, "Scan interleave: setting home %u ms / away %u ms failed: %d\n", scan_home_ms, scan_away_ms, r);
+	else
+		SLSI_INFO(sdev, "Scan interleave: home %u ms / away %u ms\n", scan_home_ms, scan_away_ms);
+}
+
+/* force_2g_only, firmware side: restrict the firmware to 2.4 GHz and let it roam only inside the band.
+ * Firmware initiated roams (including the ones the router asks for with BSS Transition requests) then
+ * cannot move the phone to 5 GHz. Same requests the SETBAND private command sends, without needing NCHO mode.
+ */
+static void slsi_apply_band_lock(struct slsi_dev *sdev, struct net_device *dev)
+{
+	int r;
+
+	if (!force_2g_only)
+		return;
+
+	r = slsi_mlme_set_band_req(sdev, dev, SLSI_FREQ_BAND_2GHZ);
+	if (r)
+		SLSI_ERR(sdev, "Band lock: mlme_set_band_req(2.4GHz) failed: %d\n", r);
+	r = slsi_set_mib_roam(sdev, dev, SLSI_PSID_UNIFI_ROAM_SCAN_BAND, 1);
+	if (r)
+		SLSI_ERR(sdev, "Band lock: roam scan band (intra-band) failed: %d\n", r);
+	else
+		SLSI_INFO(sdev, "Band lock: firmware limited to 2.4 GHz, roaming within the band\n");
+}
+
 int slsi_set_boost(struct slsi_dev *sdev, struct net_device *dev)
 {
 	int error = 0;
@@ -4832,6 +4898,8 @@ int slsi_set_boost(struct slsi_dev *sdev, struct net_device *dev)
 	SLSI_MUTEX_UNLOCK(sdev->device_config_mutex);
 
 	slsi_apply_btm_select_delta(sdev, dev);
+	slsi_apply_scan_interleave(sdev, dev);
+	slsi_apply_band_lock(sdev, dev);
 	return error;
 }
 
