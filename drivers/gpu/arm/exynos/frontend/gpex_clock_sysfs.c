@@ -24,6 +24,8 @@
 #include <gpex_utils.h>
 #include <gpex_clboost.h>
 
+#include <linux/sched.h>
+
 #include <soc/samsung/cal-if.h>
 #include <linux/sysfs_helpers.h>
 #include <linux/regulator/consumer.h>
@@ -151,8 +153,12 @@ CREATE_SYSFS_DEVICE_WRITE_FUNCTION(reset_time_in_state)
 GPEX_STATIC ssize_t set_max_lock_dvfs(const char *buf, size_t count)
 {
 	int ret, clock = 0;
+	int requested_clock = 0;
 
 	if (sysfs_streq("0", buf)) {
+		GPU_LOG(MALI_EXYNOS_WARNING,
+			"%s: SYSFS max-lock writer pid=%d comm=%s request=unlock\n",
+			__func__, current->pid, current->comm);
 		clk_info->user_max_lock_input = 0;
 		gpex_clock_lock_clock(GPU_CLOCK_MAX_UNLOCK, SYSFS_LOCK, 0);
 	} else {
@@ -162,8 +168,7 @@ GPEX_STATIC ssize_t set_max_lock_dvfs(const char *buf, size_t count)
 			return -ENOENT;
 		}
 
-		clk_info->user_max_lock_input = clock;
-
+		requested_clock = clock;
 		clock = gpex_get_valid_gpu_clock(clock, false);
 
 		ret = gpex_clock_get_table_idx(clock);
@@ -174,7 +179,23 @@ GPEX_STATIC ssize_t set_max_lock_dvfs(const char *buf, size_t count)
 			return -ENOENT;
 		}
 
+		clk_info->user_max_lock_input = requested_clock;
+
+		/*
+		 * A request for the DT maximum does not constrain DVFS.
+		 * Treat it as an unlock so a stale SYSFS lock cannot remain active.
+		 */
+		if (clock == gpex_clock_get_max_clock()) {
+			GPU_LOG(MALI_EXYNOS_WARNING,
+				"%s: SYSFS max-lock writer pid=%d comm=%s input=%d resolved=%d action=unlock\n",
+				__func__, current->pid, current->comm, requested_clock, clock);
+			gpex_clock_lock_clock(GPU_CLOCK_MAX_UNLOCK, SYSFS_LOCK, 0);
+		} else {
+			GPU_LOG(MALI_EXYNOS_WARNING,
+				"%s: SYSFS max-lock writer pid=%d comm=%s input=%d resolved=%d action=lock\n",
+				__func__, current->pid, current->comm, requested_clock, clock);
 			gpex_clock_lock_clock(GPU_CLOCK_MAX_LOCK, SYSFS_LOCK, clock);
+		}
 	}
 
 	return count;
