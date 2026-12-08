@@ -1,6 +1,8 @@
 name: Build Atlas Kernel (APatch)
 
 on:
+  push:
+    branches: [apatch]
   workflow_dispatch:
     inputs:
       selinux:
