@@ -489,10 +489,10 @@ GPEX_STATIC ssize_t show_volt(char *buf)
 	int volt = 0;
 
 	gpex_pm_lock();
-	if (g3d_regulator)
+	if (gpex_pm_get_status(false))
+		volt = gpex_clock_get_voltage(gpex_clock_get_clock_slow());
+	if (volt <= 0 && g3d_regulator)
 		volt = regulator_get_voltage(g3d_regulator);
-	else if (gpex_pm_get_status(false))
-		volt = clk_info->table[gpex_clock_get_table_idx(gpex_clock_get_clock_slow())].voltage;
 	gpex_pm_unlock();
 
 	if (volt < 0)

@@ -524,6 +524,27 @@ ssize_t fvmap_print(char *buf, unsigned int dvfs_type)
 	return len;
 }
 
+#define BOOT_UV_OFFSET_UV	62500	/* giam 62.5 mV */
+#define BOOT_UV_FLOOR_UV	450000	/* san an toan, chinh neu can */
+
+static void apply_boot_undervolt(struct rate_volt_header *head,
+				 unsigned int num_of_lv, int margin_id)
+{
+	unsigned int i, v;
+
+	if (margin_id != MARGIN_LIT && margin_id != MARGIN_BIG &&
+	    margin_id != MARGIN_G3D)
+		return;
+
+	for (i = 0; i < num_of_lv; i++) {
+		v = head->table[i].volt;
+		if (v <= BOOT_UV_FLOOR_UV)
+			continue;
+		head->table[i].volt = (v > BOOT_UV_FLOOR_UV + BOOT_UV_OFFSET_UV) ?
+				      v - BOOT_UV_OFFSET_UV : BOOT_UV_FLOOR_UV;
+	}
+}
+
 static void fvmap_copy_from_sram(void __iomem *map_base, void __iomem *sram_base)
 {
 	volatile struct fvmap_header *fvmap_header, *header;
@@ -571,6 +592,8 @@ static void fvmap_copy_from_sram(void __iomem *map_base, void __iomem *sram_base
 		optimize_rate_volt_table(old, fvmap_header[i].num_of_lv);
 
 		check_percent_margin(old, fvmap_header[i].num_of_lv);
+
+		apply_boot_undervolt(old, fvmap_header[i].num_of_lv, vclk->margin_id);
 
 		margin = init_margin_table[vclk->margin_id];
 		if (margin)
