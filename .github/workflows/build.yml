@@ -1,40 +1,160 @@
-name: Sync apatch -> compat-23.2
+name: Build Atlas Kernel (KernelSU)
 
 on:
   workflow_dispatch:
     inputs:
-      cpu_2210:
-        description: "Lấy cả SUSTAINABLE_FREQ 2210000 (có thể không boot được OneUI 7)"
-        type: boolean
-        default: false
-
-permissions:
-  contents: write
+      selinux:
+        description: "Chọn en = enforcing, per = permissive"
+        type: choice
+        default: en
+        options:
+          - en
+          - per
 
 jobs:
-  sync:
+  build:
     runs-on: ubuntu-22.04
+    env:
+      SELINUX_MODE: ${{ inputs.selinux || 'en' }}
+    timeout-minutes: 90
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
         with:
-          ref: compat-23.2
-          fetch-depth: 0
-          filter: blob:none
+          submodules: recursive
+          fetch-depth: 1
 
-      - name: Cherry-pick
-        env:
-          CPU_2210: ${{ inputs.cpu_2210 }}
+      - name: Install build dependencies
+        timeout-minutes: 8
         run: |
-          git config user.name  "quandzvl12"
-          git config user.email "${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com"
-          git fetch origin apatch
+          # Mirror azure cua runner hay loi DNS -> doi mirror, timeout ngan, khong de treo
+          sudo sed -i 's/azure.archive.ubuntu.com/archive.ubuntu.com/g' /etc/apt/apt-mirrors.txt || true
+          APT_OPTS="-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15"
+          sudo apt-get update $APT_OPTS || true
+          sudo apt-get install -y --no-install-recommends $APT_OPTS \
+            build-essential \
+            bison \
+            flex \
+            libncurses5-dev \
+            libssl-dev \
+            bc \
+            python3 \
+            libelf-dev \
+            ccache \
+            zip \
+            device-tree-compiler \
+            libfdt-dev
 
-          # wifi switches, txq-watch, volt + undervolt, GPU max-lock
-          git cherry-pick -x -X theirs 5846c369a3ec d9b80dc6ffe1 df44aad76eba 3e0688c6ea26
+      - name: Download AOSP Clang
+        timeout-minutes: 15
+        run: |
+          mkdir -p clang-r547379
+          curl -fL --retry 5 --retry-delay 5 --retry-connrefused "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" -o clang.tar.gz
+          tar -xzf clang.tar.gz -C clang-r547379
+          chmod -R +x clang-r547379/bin
+          rm -f clang.tar.gz
 
-          if [ "$CPU_2210" = "true" ]; then
-            git cherry-pick -x 8e8d1c493910
+      - name: Build kernel
+        run: |
+          export PATH="$(pwd)/clang-r547379/bin:${PATH}"
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+
+          mkdir out
+
+          make ARCH=arm64 O=out CC=clang exynos850-a21snsxx_defconfig
+
+          # Tat cac tuy chon debug ton CPU
+          bash scripts/config --file out/.config -d KFENCE -d DEBUG_ATOMIC_SLEEP -d LTO_CLANG -d THINLTO
+          # bash scripts/config --file out/.config -d SEC_DEBUG_TSP_LOG -d TOUCHSCREEN_HIMAX_DEBUG
+          make ARCH=arm64 O=out CC=clang olddefconfig
+          grep -E "CONFIG_(KFENCE|DEBUG_ATOMIC_SLEEP|LTO_CLANG|THINLTO)[= ]" out/.config || true
+          if grep -qE '^CONFIG_(LTO_CLANG|THINLTO)=y$' out/.config; then
+            echo "ERROR: LTO or ThinLTO is still enabled"
+            exit 1
           fi
 
-          git log --oneline -6
-          git push origin HEAD:compat-23.2
+          # Chon che do SELinux tu Actions: en hoac per
+          if [ "${SELINUX_MODE}" = "per" ]; then
+            echo "SELinux: build PERMISSIVE"
+            H=security/selinux/include/security.h
+            grep -q 'return READ_ONCE(state->enforcing);' "$H"
+            grep -q '^CONFIG_SECURITY_SELINUX_DEVELOP=y' out/.config || {
+              echo "ERROR: CONFIG_SECURITY_SELINUX_DEVELOP is required for permissive build"
+              exit 1
+            }
+            sed -i 's|return READ_ONCE(state->enforcing);|return false; /* permissive build */|' "$H"
+            sed -i 's|WRITE_ONCE(state->enforcing, value);|(void)value; /* permissive build */|' "$H"
+            grep -q 'return false; /\* permissive build \*/' "$H"
+            grep -q '(void)value; /\* permissive build \*/' "$H"
+          else
+            echo "SELinux: build ENFORCING"
+            bash scripts/config --file out/.config -d SECURITY_SELINUX_DEVELOP
+            make ARCH=arm64 O=out CC=clang olddefconfig
+            grep -q '^# CONFIG_SECURITY_SELINUX_DEVELOP is not set' out/.config || {
+              echo "ERROR: could not disable CONFIG_SECURITY_SELINUX_DEVELOP for enforcing build"
+              exit 1
+            }
+          fi
+
+          # Chi toi uu lich xep lenh cho A55, khong doi tap lenh
+          grep -q '^CONFIG_KSU=y' out/.config || { echo "ERROR: CONFIG_KSU chua bat"; exit 1; }
+          make ARCH=arm64 O=out CC=clang KCFLAGS="-mtune=cortex-a55" -j$(nproc)
+
+      - name: Build dtb
+        run: |
+          dtc -I dts -O dtb -o raw.dtb arch/arm64/boot/dts/exynos/exynos3830.dts
+
+          # Thu nhanh main truoc, roi master
+          for BR in main master; do
+            curl -sL --retry 5 --retry-delay 5 --retry-connrefused -f \
+              "https://android.googlesource.com/platform/prebuilts/misc/+/${BR}/linux-x86/libufdt/mkdtimg?format=TEXT" \
+              -o mkdtimg.b64 || continue
+            base64 -d mkdtimg.b64 > mkdtimg 2>/dev/null || true
+            [ -s mkdtimg ] && break
+          done
+          rm -f mkdtimg.b64
+
+          if [ ! -s mkdtimg ]; then
+            echo "mkdtimg download/decode failed - resulting file is empty, aborting"
+            exit 1
+          fi
+
+          chmod +x mkdtimg
+          ./mkdtimg create dtb --page_size=2048 --custom1=0xff000000 raw.dtb
+          echo "dtb size: $(du -h dtb | cut -f1)"
+
+      - name: Verify build
+        run: |
+          if [ ! -f out/arch/arm64/boot/Image ]; then
+            echo "Kernel Image not found!"
+            exit 1
+          fi
+          echo "Kernel Image size: $(du -h out/arch/arm64/boot/Image | cut -f1)"
+
+      - name: Package flashable zip
+        run: |
+          BUILD_SHA=$(git rev-parse --short HEAD)
+          git clone https://github.com/osm0sis/AnyKernel3
+          cd AnyKernel3
+          git checkout db90e19
+          cd ..
+          cp out/arch/arm64/boot/Image AnyKernel3/
+          cp dtb AnyKernel3/dtb
+          cp .github/anykernel.sh AnyKernel3/anykernel.sh
+
+          cd AnyKernel3
+          rm -f kernel/zImage
+          chmod +x anykernel.sh
+
+          zip -r9 "${GITHUB_WORKSPACE}/atlas-ksu.zip" * -x .git README.md *placeholder
+
+          echo "BUILD_SHA=${BUILD_SHA}" >> "${GITHUB_ENV}"
+
+      - name: Upload flashable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-ksu-${{ env.BUILD_SHA }}-${{ env.SELINUX_MODE }}.zip
+          path: atlas-ksu.zip
