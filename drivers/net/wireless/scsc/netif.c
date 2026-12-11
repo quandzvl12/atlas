@@ -1357,6 +1357,10 @@ static atomic_t slsi_txw_depth = ATOMIC_INIT(0);
 static pid_t slsi_txw_pid;
 static char slsi_txw_comm[TASK_COMM_LEN];
 static u8 slsi_txw_bad[SLSI_TXW_MAXQ];
+static unsigned long slsi_txw_last_softirq_kick[SLSI_TXW_MAXQ];
+static u32 slsi_txw_reschedules[SLSI_TXW_MAXQ];
+static u32 slsi_txw_softirq_kicks[SLSI_TXW_MAXQ];
+static s16 slsi_txw_last_kick_cpu[SLSI_TXW_MAXQ];
 static unsigned long slsi_txw_last_report;
 static bool slsi_txw_started;
 
@@ -1371,7 +1375,6 @@ static void slsi_txw_check(struct work_struct *work)
 		int i, worst = -1;
 		int n = min_t(int, dev->num_tx_queues, SLSI_TXW_MAXQ);
 		unsigned int worst_qlen = 0;
-		unsigned int qdisc_rekicks = 0;
 		bool report = false;
 
 		rcu_read_lock();
@@ -1391,20 +1394,31 @@ static void slsi_txw_check(struct work_struct *work)
 				}
 
 				/*
-				 * Repair only the dormant-qdisc case:
-				 * backlog exists, the driver queue is not XOFF, and qdisc
-				 * has neither a runner nor a pending NET_TX schedule.
-				 *
-				 * netif_schedule_queue() is idempotent through
-				 * __QDISC_STATE_SCHED. Do not clear qdisc state or wake a
-				 * queue stopped by the driver.
+				 * Recover only the host-side qdisc hand-off:
+				 * - If no NET_TX schedule is pending, schedule it normally.
+				 * - If SCHED is already set but the qdisc is still not running
+				 *   after 5 seconds, locate the CPU whose output_queue owns it
+				 *   and raise NET_TX there. The core helper never clears SCHED
+				 *   or edits the output_queue list.
+				 * Never wake a queue stopped by the Wi-Fi driver.
 				 */
 				if (slsi_txw_bad[i] >= 3 && q &&
 				    !netif_xmit_stopped(txq) &&
-				    !qdisc_is_running(q) &&
-				    !test_bit(__QDISC_STATE_SCHED, &q->state)) {
-					netif_schedule_queue(txq);
-					qdisc_rekicks++;
+				    !qdisc_is_running(q)) {
+					if (!test_bit(__QDISC_STATE_SCHED, &q->state)) {
+						netif_schedule_queue(txq);
+						slsi_txw_reschedules[i]++;
+					} else if (slsi_txw_bad[i] >= 10 &&
+						   time_after(jiffies, slsi_txw_last_softirq_kick[i] + 5 * HZ)) {
+						int kick_cpu;
+
+						slsi_txw_last_softirq_kick[i] = jiffies;
+						kick_cpu = netif_kick_scheduled_queue(txq);
+						if (kick_cpu >= 0) {
+							slsi_txw_softirq_kicks[i]++;
+							slsi_txw_last_kick_cpu[i] = kick_cpu;
+						}
+					}
 				}
 			} else {
 				slsi_txw_bad[i] = 0;
@@ -1422,9 +1436,11 @@ static void slsi_txw_check(struct work_struct *work)
 			struct task_struct *t;
 
 			slsi_txw_last_report = jiffies;
-			pr_err("slsi txq-watch: wlan0 txq%d qlen=%u drops=%u qdisc_running=%d qdisc_state=0x%lx sched=%d qdisc_rekicks=%u xoff=%d txq_state=0x%lx | xmit depth=%d since_enter=%lldms since_leave=%lldms last_xmit_task=%s[%d]\\n",
+			pr_err("slsi txq-watch: wlan0 txq%d qlen=%u drops=%u qdisc_running=%d qdisc_state=0x%lx sched=%d reschedules=%u softirq_kicks=%u kick_cpu=%d xoff=%d txq_state=0x%lx | xmit depth=%d since_enter=%lldms since_leave=%lldms last_xmit_task=%s[%d]\n",
 			       worst, worst_qlen, q ? q->qstats.drops : 0, q ? qdisc_is_running(q) : -1,
-			       qstate, qdisc_scheduled, qdisc_rekicks,
+			       qstate, qdisc_scheduled, slsi_txw_reschedules[worst],
+			       slsi_txw_softirq_kicks[worst],
+			       slsi_txw_softirq_kicks[worst] ? slsi_txw_last_kick_cpu[worst] : -1,
 			       netif_xmit_stopped(txq), txq->state, depth,
 			       (now - atomic64_read(&slsi_txw_in_ns)) / NSEC_PER_MSEC,
 			       (now - atomic64_read(&slsi_txw_out_ns)) / NSEC_PER_MSEC,

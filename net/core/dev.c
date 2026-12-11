@@ -76,6 +76,7 @@
 #include <linux/bitops.h>
 #include <linux/capability.h>
 #include <linux/cpu.h>
+#include <linux/smp.h>
 #include <linux/types.h>
 #include <linux/kernel.h>
 #include <linux/hash.h>
@@ -2926,6 +2927,71 @@ void netif_schedule_queue(struct netdev_queue *txq)
 	rcu_read_unlock();
 }
 EXPORT_SYMBOL(netif_schedule_queue);
+
+/*
+ * Re-raise NET_TX on the CPU that currently owns a scheduled qdisc.
+ *
+ * __netif_schedule() deliberately does nothing when SCHED is already set.
+ * That is normally correct because the qdisc is already linked into one
+ * CPU's softnet_data.output_queue. If that pending hand-off becomes stale,
+ * a plain netif_schedule_queue() cannot wake it again. This helper only
+ * searches the per-CPU pending lists and raises NET_TX on the owner CPU;
+ * it does not remove, relink, or clear the qdisc's SCHED bit.
+ */
+struct netif_qdisc_kick_data {
+	struct Qdisc *qdisc;
+	bool found;
+};
+
+static void netif_kick_qdisc_cpu(void *arg)
+{
+	struct netif_qdisc_kick_data *data = arg;
+	struct softnet_data *sd = this_cpu_ptr(&softnet_data);
+	struct Qdisc *q;
+	unsigned long flags;
+
+	local_irq_save(flags);
+	for (q = sd->output_queue; q; q = q->next_sched) {
+		if (q == data->qdisc) {
+			data->found = true;
+			raise_softirq_irqoff(NET_TX_SOFTIRQ);
+			break;
+		}
+	}
+	local_irq_restore(flags);
+}
+
+int netif_kick_scheduled_queue(struct netdev_queue *txq)
+{
+	struct Qdisc *q;
+	int cpu, ret = -ENOENT;
+
+	/* The caller is a workqueue worker; pin the online CPU set while scanning. */
+	get_online_cpus();
+	rcu_read_lock();
+	q = rcu_dereference(txq->qdisc);
+	if (!q || !test_bit(__QDISC_STATE_SCHED, &q->state))
+		goto out;
+
+	for_each_online_cpu(cpu) {
+		struct netif_qdisc_kick_data data = {
+			.qdisc = q,
+			.found = false,
+		};
+		int err;
+
+		err = smp_call_function_single(cpu, netif_kick_qdisc_cpu, &data, 1);
+		if (!err && data.found) {
+			ret = cpu;
+			break;
+		}
+	}
+out:
+	rcu_read_unlock();
+	put_online_cpus();
+	return ret;
+}
+EXPORT_SYMBOL(netif_kick_scheduled_queue);
 
 void netif_tx_wake_queue(struct netdev_queue *dev_queue)
 {

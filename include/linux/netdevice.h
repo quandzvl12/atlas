@@ -3173,6 +3173,7 @@ static inline void dev_xmit_recursion_dec(void)
 
 void __netif_schedule(struct Qdisc *q);
 void netif_schedule_queue(struct netdev_queue *txq);
+int netif_kick_scheduled_queue(struct netdev_queue *txq);
 
 static inline void netif_tx_schedule_all(struct net_device *dev)
 {
