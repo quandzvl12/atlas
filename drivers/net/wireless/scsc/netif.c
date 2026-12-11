@@ -1363,6 +1363,12 @@ static u32 slsi_txw_softirq_attempts[SLSI_TXW_MAXQ];
 static u32 slsi_txw_softirq_kicks[SLSI_TXW_MAXQ];
 static u32 slsi_txw_softirq_misses[SLSI_TXW_MAXQ];
 static s16 slsi_txw_last_kick_cpu[SLSI_TXW_MAXQ];
+static u32 slsi_txw_defer_down[SLSI_TXW_MAXQ];
+static u32 slsi_txw_defer_carrier[SLSI_TXW_MAXQ];
+static u32 slsi_txw_defer_xoff[SLSI_TXW_MAXQ];
+static u32 slsi_txw_defer_running[SLSI_TXW_MAXQ];
+static u32 slsi_txw_kick_wait[SLSI_TXW_MAXQ];
+static u32 slsi_txw_kick_cooldown[SLSI_TXW_MAXQ];
 static unsigned long slsi_txw_last_report;
 static bool slsi_txw_started;
 
@@ -1404,14 +1410,28 @@ static void slsi_txw_check(struct work_struct *work)
 				 *   or edits the output_queue list.
 				 * Never wake a queue stopped by the Wi-Fi driver.
 				 */
-				if (slsi_txw_bad[i] >= 3 && q &&
-				    !netif_xmit_stopped(txq) &&
-				    !qdisc_is_running(q)) {
-					if (!test_bit(__QDISC_STATE_SCHED, &q->state)) {
+				/*
+				 * A qdisc backlog sampled while wlan0 has no carrier is
+				 * not evidence of a dormant NET_TX runner. Do not keep
+				 * scheduling/kicking a queue while the WLAN service/link
+				 * is down; record the reason so the next capture can
+				 * separate link recovery from a scheduler hand-off fault.
+				 */
+				if (slsi_txw_bad[i] >= 3 && q) {
+					if (!netif_running(dev)) {
+						slsi_txw_defer_down[i]++;
+					} else if (!netif_carrier_ok(dev)) {
+						slsi_txw_defer_carrier[i]++;
+					} else if (netif_xmit_stopped(txq)) {
+						slsi_txw_defer_xoff[i]++;
+					} else if (qdisc_is_running(q)) {
+						slsi_txw_defer_running[i]++;
+					} else if (!test_bit(__QDISC_STATE_SCHED, &q->state)) {
 						netif_schedule_queue(txq);
 						slsi_txw_reschedules[i]++;
-					} else if (slsi_txw_bad[i] >= 10 &&
-						   time_after(jiffies, slsi_txw_last_softirq_kick[i] + 5 * HZ)) {
+					} else if (slsi_txw_bad[i] < 10) {
+						slsi_txw_kick_wait[i]++;
+					} else if (time_after(jiffies, slsi_txw_last_softirq_kick[i] + 5 * HZ)) {
 						int kick_cpu;
 
 						slsi_txw_last_softirq_kick[i] = jiffies;
@@ -1423,6 +1443,8 @@ static void slsi_txw_check(struct work_struct *work)
 						} else {
 							slsi_txw_softirq_misses[i]++;
 						}
+					} else {
+						slsi_txw_kick_cooldown[i]++;
 					}
 				}
 			} else {
@@ -1441,13 +1463,21 @@ static void slsi_txw_check(struct work_struct *work)
 			struct task_struct *t;
 
 			slsi_txw_last_report = jiffies;
-			pr_err("slsi txq-watch: wlan0 txq%d qlen=%u drops=%u qdisc_running=%d qdisc_state=0x%lx sched=%d reschedules=%u softirq_attempts=%u softirq_kicks=%u softirq_misses=%u kick_cpu=%d xoff=%d txq_state=0x%lx | xmit depth=%d since_enter=%lldms since_leave=%lldms last_xmit_task=%s[%d]\n",
+			int dev_running = netif_running(dev);
+			int carrier = netif_carrier_ok(dev);
+
+			slsi_txw_last_report = jiffies;
+			pr_err("slsi txq-watch: wlan0 txq%d qlen=%u drops=%u qdisc_running=%d qdisc_state=0x%lx sched=%d reschedules=%u softirq_attempts=%u softirq_kicks=%u softirq_misses=%u kick_cpu=%d streak=%u dev_running=%d carrier=%d defer_down=%u defer_carrier=%u defer_xoff=%u defer_running=%u kick_wait=%u kick_cooldown=%u xoff=%d txq_state=0x%lx | xmit depth=%d since_enter=%lldms since_leave=%lldms last_xmit_task=%s[%d]\\n",
 			       worst, worst_qlen, q ? q->qstats.drops : 0, q ? qdisc_is_running(q) : -1,
 			       qstate, qdisc_scheduled, slsi_txw_reschedules[worst],
 			       slsi_txw_softirq_attempts[worst],
 			       slsi_txw_softirq_kicks[worst],
 			       slsi_txw_softirq_misses[worst],
 			       slsi_txw_softirq_kicks[worst] ? slsi_txw_last_kick_cpu[worst] : -1,
+			       slsi_txw_bad[worst], dev_running, carrier,
+			       slsi_txw_defer_down[worst], slsi_txw_defer_carrier[worst],
+			       slsi_txw_defer_xoff[worst], slsi_txw_defer_running[worst],
+			       slsi_txw_kick_wait[worst], slsi_txw_kick_cooldown[worst],
 			       netif_xmit_stopped(txq), txq->state, depth,
 			       (now - atomic64_read(&slsi_txw_in_ns)) / NSEC_PER_MSEC,
 			       (now - atomic64_read(&slsi_txw_out_ns)) / NSEC_PER_MSEC,
