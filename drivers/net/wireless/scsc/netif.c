@@ -1371,21 +1371,40 @@ static void slsi_txw_check(struct work_struct *work)
 		int i, worst = -1;
 		int n = min_t(int, dev->num_tx_queues, SLSI_TXW_MAXQ);
 		unsigned int worst_qlen = 0;
+		unsigned int qdisc_rekicks = 0;
 		bool report = false;
 
 		rcu_read_lock();
 		for (i = 0; i < n; i++) {
-			struct Qdisc *q = rcu_dereference(netdev_get_tx_queue(dev, i)->qdisc);
+			struct netdev_queue *txq = netdev_get_tx_queue(dev, i);
+			struct Qdisc *q = rcu_dereference(txq->qdisc);
 			unsigned int qlen = q ? q->q.qlen : 0;
 
 			if (qlen >= SLSI_TXW_QLEN) {
 				if (slsi_txw_bad[i] < 255)
 					slsi_txw_bad[i]++;
-				if (slsi_txw_bad[i] == 3)
+				if (slsi_txw_bad[i] == 3 || slsi_txw_bad[i] >= 10)
 					report = true;
 				if (qlen > worst_qlen) {
 					worst_qlen = qlen;
 					worst = i;
+				}
+
+				/*
+				 * Repair only the dormant-qdisc case:
+				 * backlog exists, the driver queue is not XOFF, and qdisc
+				 * has neither a runner nor a pending NET_TX schedule.
+				 *
+				 * netif_schedule_queue() is idempotent through
+				 * __QDISC_STATE_SCHED. Do not clear qdisc state or wake a
+				 * queue stopped by the driver.
+				 */
+				if (slsi_txw_bad[i] >= 3 && q &&
+				    !netif_xmit_stopped(txq) &&
+				    !qdisc_is_running(q) &&
+				    !test_bit(__QDISC_STATE_SCHED, &q->state)) {
+					netif_schedule_queue(txq);
+					qdisc_rekicks++;
 				}
 			} else {
 				slsi_txw_bad[i] = 0;
@@ -1398,11 +1417,14 @@ static void slsi_txw_check(struct work_struct *work)
 			s64 now = ktime_get_ns();
 			int depth = atomic_read(&slsi_txw_depth);
 			pid_t pid = READ_ONCE(slsi_txw_pid);
+			unsigned long qstate = q ? READ_ONCE(q->state) : 0;
+			int qdisc_scheduled = q ? test_bit(__QDISC_STATE_SCHED, &q->state) : -1;
 			struct task_struct *t;
 
 			slsi_txw_last_report = jiffies;
-			pr_err("slsi txq-watch: wlan0 txq%d qlen=%u drops=%u qdisc_running=%d xoff=%d state=0x%lx | xmit depth=%d since_enter=%lldms since_leave=%lldms last_xmit_task=%s[%d]\n",
+			pr_err("slsi txq-watch: wlan0 txq%d qlen=%u drops=%u qdisc_running=%d qdisc_state=0x%lx sched=%d qdisc_rekicks=%u xoff=%d txq_state=0x%lx | xmit depth=%d since_enter=%lldms since_leave=%lldms last_xmit_task=%s[%d]\\n",
 			       worst, worst_qlen, q ? q->qstats.drops : 0, q ? qdisc_is_running(q) : -1,
+			       qstate, qdisc_scheduled, qdisc_rekicks,
 			       netif_xmit_stopped(txq), txq->state, depth,
 			       (now - atomic64_read(&slsi_txw_in_ns)) / NSEC_PER_MSEC,
 			       (now - atomic64_read(&slsi_txw_out_ns)) / NSEC_PER_MSEC,

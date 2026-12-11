@@ -580,7 +580,9 @@ int slsi_tx_data(struct slsi_dev *sdev, struct net_device *dev, struct sk_buff *
 					  vif_index,
 					  peer_index);
 	if (ret < 0) {
-		SLSI_NET_WARN(dev, "no fcq for " MACSTR ", drop Tx frame\n", MAC2STR(eth_hdr(skb)->h_dest));
+		SLSI_NET_WARN(dev, "no fcq (rc=%d qmap=%u peer_aid=%u queueset=%u ac=%u) for " MACSTR ", drop Tx frame\n",
+			      ret, skb->queue_mapping, peer->aid, peer->queueset, tq,
+			      MAC2STR(eth_hdr(skb)->h_dest));
 		slsi_spinlock_unlock(&ndev_vif->peer_lock);
 		if (original_skb)
 			consume_skb(skb);

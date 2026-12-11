@@ -4803,14 +4803,15 @@ exit_with_vif:
  * Management request (802.11v). The firmware default is lenient: on a router that steers a phone
  * from a strong 2.4 GHz link (-43 dBm) to a 5 GHz channel it measures at -68..-72 dBm, the roam is
  * accepted and the link then falls apart. Valid range is 0..100 (the firmware limit). Any other
- * value, including the default of 255, leaves the firmware default untouched. The value is applied
+ * value above 100 leaves the firmware default untouched. The default 40 asks for a more competitive candidate.
+ * The value is applied
  * on every connect, so it can be changed at runtime:
  *   echo N > /sys/module/scsc_wlan/parameters/btm_select_delta   (then reconnect)
  * The firmware value found before the write is logged to help pick N.
  */
-static uint btm_select_delta = 255;
+static uint btm_select_delta = 40;
 module_param(btm_select_delta, uint, 0644);
-MODULE_PARM_DESC(btm_select_delta, "BTM roam candidate eligibility delta, 0-100; other values keep the firmware default");
+MODULE_PARM_DESC(btm_select_delta, "BTM roam candidate eligibility delta, 0-100 (default 40); values above 100 keep the firmware default");
 
 static void slsi_apply_btm_select_delta(struct slsi_dev *sdev, struct net_device *dev)
 {
@@ -4834,17 +4835,18 @@ static void slsi_apply_btm_select_delta(struct slsi_dev *sdev, struct net_device
  * radio away from the home channel for about 7 seconds and everything in flight (game packets, pings) is
  * lost for that long. LOW_LATENCY_3 makes the scan alternate between the home channel and the scan
  * channels. scan_home_ms is the time spent on the home channel between two visits, scan_away_ms the time
- * spent away. Both 0 (default) leaves the firmware default untouched. Applied on every connect, so it can
+ * spent away. The default 40/40 ms interleave limits continuous gaps; set both to 0 to restore firmware
+ * defaults. Applied on every connect, so it can
  * be changed at runtime:
- *   echo 40 > /sys/module/scsc_wlan/parameters/scan_home_ms
- *   echo 40 > /sys/module/scsc_wlan/parameters/scan_away_ms     (then reconnect)
+ *   echo 0 > /sys/module/scsc_wlan/parameters/scan_home_ms
+ *   echo 0 > /sys/module/scsc_wlan/parameters/scan_away_ms     (then reconnect to restore defaults)
  */
-static uint scan_home_ms;
-static uint scan_away_ms;
+static uint scan_home_ms = 40;
+static uint scan_away_ms = 40;
 module_param(scan_home_ms, uint, 0644);
-MODULE_PARM_DESC(scan_home_ms, "Home channel time between scan channel visits in ms, 0 = firmware default");
+MODULE_PARM_DESC(scan_home_ms, "Home channel time between scan channel visits in ms, default 40; 0 = firmware default");
 module_param(scan_away_ms, uint, 0644);
-MODULE_PARM_DESC(scan_away_ms, "Time spent away from the home channel per scan visit in ms, 0 = firmware default");
+MODULE_PARM_DESC(scan_away_ms, "Time spent away from the home channel per scan visit in ms, default 40; 0 = firmware default");
 
 static void slsi_apply_scan_interleave(struct slsi_dev *sdev, struct net_device *dev)
 {
