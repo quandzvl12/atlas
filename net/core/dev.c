@@ -2966,8 +2966,11 @@ int netif_kick_scheduled_queue(struct netdev_queue *txq)
 	struct Qdisc *q;
 	int cpu, ret = -ENOENT;
 
-	/* The caller is a workqueue worker; pin the online CPU set while scanning. */
-	get_online_cpus();
+	/*
+	 * Keep this helper non-sleeping: the SCSC caller may already hold RCU.
+	 * A CPU that goes offline during the scan makes smp_call_function_single()
+	 * fail; dev_cpu_dead() migrates its pending output_queue to an online CPU.
+	 */
 	rcu_read_lock();
 	q = rcu_dereference(txq->qdisc);
 	if (!q || !test_bit(__QDISC_STATE_SCHED, &q->state))
@@ -2988,7 +2991,6 @@ int netif_kick_scheduled_queue(struct netdev_queue *txq)
 	}
 out:
 	rcu_read_unlock();
-	put_online_cpus();
 	return ret;
 }
 EXPORT_SYMBOL(netif_kick_scheduled_queue);
