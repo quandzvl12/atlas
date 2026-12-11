@@ -1461,8 +1461,6 @@ static void slsi_txw_check(struct work_struct *work)
 			unsigned long qstate = q ? READ_ONCE(q->state) : 0;
 			int qdisc_scheduled = q ? test_bit(__QDISC_STATE_SCHED, &q->state) : -1;
 			struct task_struct *t;
-
-			slsi_txw_last_report = jiffies;
 			int dev_running = netif_running(dev);
 			int carrier = netif_carrier_ok(dev);
 
