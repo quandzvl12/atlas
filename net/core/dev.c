@@ -76,6 +76,7 @@
 #include <linux/bitops.h>
 #include <linux/capability.h>
 #include <linux/cpu.h>
+#include <linux/percpu.h>
 #include <linux/smp.h>
 #include <linux/types.h>
 #include <linux/kernel.h>
@@ -278,6 +279,155 @@ static RAW_NOTIFIER_HEAD(netdev_chain);
 
 DEFINE_PER_CPU_ALIGNED(struct softnet_data, softnet_data);
 EXPORT_PER_CPU_SYMBOL(softnet_data);
+
+/*
+ * Per-CPU diagnostics for the wlan0 transmit qdisc. These counters only
+ * observe the TX path; they do not change scheduling, queue state or packet
+ * ownership. The driver samples them while it already has a persistent
+ * qdisc backlog, avoiding per-packet logging.
+ */
+struct netif_txq_diag_cpu {
+	u64 net_tx_action_runs;
+	struct netif_txq_exec_stats queue[NETIF_TXQ_DIAG_MAX_QUEUES];
+};
+
+static DEFINE_PER_CPU(struct netif_txq_diag_cpu, netif_txq_diag_stats);
+
+static int netif_txq_diag_queue_index(struct netdev_queue *txq)
+{
+	struct net_device *dev;
+	unsigned int i, n;
+
+	if (!txq)
+		return -1;
+
+	dev = READ_ONCE(txq->dev);
+	if (!dev || strncmp(dev->name, "wlan0", IFNAMSIZ))
+		return -1;
+
+	n = min_t(unsigned int, dev->num_tx_queues,
+		  NETIF_TXQ_DIAG_MAX_QUEUES);
+	for (i = 0; i < n; i++)
+		if (netdev_get_tx_queue(dev, i) == txq)
+			return i;
+
+	return -1;
+}
+
+void netif_txq_diag_net_tx_action(void)
+{
+	struct netif_txq_diag_cpu *diag = this_cpu_ptr(&netif_txq_diag_stats);
+
+	diag->net_tx_action_runs++;
+}
+EXPORT_SYMBOL_GPL(netif_txq_diag_net_tx_action);
+
+void netif_txq_diag_qdisc_run(struct netdev_queue *txq,
+			      unsigned int qlen_before,
+			      unsigned int qlen_after)
+{
+	struct netif_txq_diag_cpu *diag;
+	struct netif_txq_exec_stats *stats;
+	int index = netif_txq_diag_queue_index(txq);
+
+	if (index < 0)
+		return;
+
+	diag = this_cpu_ptr(&netif_txq_diag_stats);
+	stats = &diag->queue[index];
+	stats->qdisc_seen++;
+	stats->qdisc_run_calls++;
+	stats->qdisc_qlen_before_sum += qlen_before;
+	stats->qdisc_qlen_after_sum += qlen_after;
+	stats->last_qlen_before = qlen_before;
+	stats->last_qlen_after = qlen_after;
+}
+EXPORT_SYMBOL_GPL(netif_txq_diag_qdisc_run);
+
+void netif_txq_diag_event(struct netdev_queue *txq,
+			  enum netif_txq_diag_event event,
+			  unsigned int qlen_before,
+			  unsigned int qlen_after)
+{
+	struct netif_txq_diag_cpu *diag;
+	struct netif_txq_exec_stats *stats;
+	int index = netif_txq_diag_queue_index(txq);
+
+	if (index < 0)
+		return;
+
+	diag = this_cpu_ptr(&netif_txq_diag_stats);
+	stats = &diag->queue[index];
+	stats->last_qlen_before = qlen_before;
+	stats->last_qlen_after = qlen_after;
+
+	switch (event) {
+	case NETIF_TXQ_DIAG_RESTART:
+		stats->restart_calls++;
+		break;
+	case NETIF_TXQ_DIAG_DEQUEUE_STOPPED:
+		stats->dequeue_stopped++;
+		break;
+	case NETIF_TXQ_DIAG_DEQUEUE_BAD_TXQ:
+		stats->dequeue_bad_txq++;
+		break;
+	case NETIF_TXQ_DIAG_DEQUEUE_EMPTY_BACKLOG:
+		stats->dequeue_empty_backlog++;
+		break;
+	case NETIF_TXQ_DIAG_DEQUEUED:
+		stats->packets_dequeued++;
+		break;
+	case NETIF_TXQ_DIAG_XMIT_STOPPED:
+		stats->xmit_stopped++;
+		break;
+	case NETIF_TXQ_DIAG_XMIT_BUSY:
+		stats->xmit_busy++;
+		break;
+	case NETIF_TXQ_DIAG_XMIT_OK:
+		stats->xmit_ok++;
+		break;
+	case NETIF_TXQ_DIAG_XMIT_ERROR:
+		stats->xmit_error++;
+		break;
+	default:
+		break;
+	}
+}
+EXPORT_SYMBOL_GPL(netif_txq_diag_event);
+
+void netif_get_txq_exec_stats(unsigned int cpu, unsigned int txq,
+			      struct netif_txq_exec_stats *stats)
+{
+	struct netif_txq_diag_cpu *diag;
+	struct netif_txq_exec_stats *src;
+
+	if (!stats)
+		return;
+	memset(stats, 0, sizeof(*stats));
+	if (cpu >= nr_cpu_ids || !cpu_possible(cpu) ||
+	    txq >= NETIF_TXQ_DIAG_MAX_QUEUES)
+		return;
+
+	diag = per_cpu_ptr(&netif_txq_diag_stats, cpu);
+	src = &diag->queue[txq];
+	stats->net_tx_action_runs = READ_ONCE(diag->net_tx_action_runs);
+	stats->qdisc_seen = READ_ONCE(src->qdisc_seen);
+	stats->qdisc_run_calls = READ_ONCE(src->qdisc_run_calls);
+	stats->qdisc_qlen_before_sum = READ_ONCE(src->qdisc_qlen_before_sum);
+	stats->qdisc_qlen_after_sum = READ_ONCE(src->qdisc_qlen_after_sum);
+	stats->restart_calls = READ_ONCE(src->restart_calls);
+	stats->dequeue_stopped = READ_ONCE(src->dequeue_stopped);
+	stats->dequeue_bad_txq = READ_ONCE(src->dequeue_bad_txq);
+	stats->dequeue_empty_backlog = READ_ONCE(src->dequeue_empty_backlog);
+	stats->packets_dequeued = READ_ONCE(src->packets_dequeued);
+	stats->xmit_stopped = READ_ONCE(src->xmit_stopped);
+	stats->xmit_busy = READ_ONCE(src->xmit_busy);
+	stats->xmit_ok = READ_ONCE(src->xmit_ok);
+	stats->xmit_error = READ_ONCE(src->xmit_error);
+	stats->last_qlen_before = READ_ONCE(src->last_qlen_before);
+	stats->last_qlen_after = READ_ONCE(src->last_qlen_after);
+}
+EXPORT_SYMBOL_GPL(netif_get_txq_exec_stats);
 
 #ifdef CONFIG_LOCKDEP
 /*
@@ -4819,6 +4969,8 @@ static __latent_entropy void net_tx_action(struct softirq_action *h)
 {
 	struct softnet_data *sd = this_cpu_ptr(&softnet_data);
 
+	netif_txq_diag_net_tx_action();
+
 	if (sd->completion_queue) {
 		struct sk_buff *clist;
 
@@ -4871,7 +5023,15 @@ static __latent_entropy void net_tx_action(struct softirq_action *h)
 			 */
 			smp_mb__before_atomic();
 			clear_bit(__QDISC_STATE_SCHED, &q->state);
-			qdisc_run(q);
+			if (q->dev_queue) {
+				unsigned int qlen_before = READ_ONCE(q->q.qlen);
+
+				qdisc_run(q);
+				netif_txq_diag_qdisc_run(q->dev_queue, qlen_before,
+							 READ_ONCE(q->q.qlen));
+			} else {
+				qdisc_run(q);
+			}
 			if (root_lock)
 				spin_unlock(root_lock);
 		}
