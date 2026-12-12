@@ -221,8 +221,9 @@ static void try_bulk_dequeue_skb_slow(struct Qdisc *q,
 static struct sk_buff *dequeue_skb(struct Qdisc *q, bool *validate,
 				   int *packets)
 {
-	const struct netdev_queue *txq = q->dev_queue;
+	struct netdev_queue *txq = q->dev_queue;
 	struct sk_buff *skb = NULL;
+	unsigned int qlen_before = READ_ONCE(q->q.qlen);
 
 	*packets = 1;
 	if (unlikely(!skb_queue_empty(&q->gso_skb))) {
@@ -261,6 +262,8 @@ static struct sk_buff *dequeue_skb(struct Qdisc *q, bool *validate,
 			}
 		} else {
 			skb = NULL;
+			netif_txq_diag_event(txq, NETIF_TXQ_DIAG_DEQUEUE_STOPPED,
+					     qlen_before, READ_ONCE(q->q.qlen));
 		}
 		if (lock)
 			spin_unlock(lock);
@@ -270,13 +273,19 @@ validate:
 	*validate = true;
 
 	if ((q->flags & TCQ_F_ONETXQUEUE) &&
-	    netif_xmit_frozen_or_stopped(txq))
+	    netif_xmit_frozen_or_stopped(txq)) {
+		netif_txq_diag_event(txq, NETIF_TXQ_DIAG_DEQUEUE_STOPPED,
+				     qlen_before, READ_ONCE(q->q.qlen));
 		return skb;
+	}
 
 	skb = qdisc_dequeue_skb_bad_txq(q);
 	if (unlikely(skb)) {
-		if (skb == SKB_XOFF_MAGIC)
+		if (skb == SKB_XOFF_MAGIC) {
+			netif_txq_diag_event(txq, NETIF_TXQ_DIAG_DEQUEUE_BAD_TXQ,
+					     qlen_before, READ_ONCE(q->q.qlen));
 			return NULL;
+		}
 		goto bulk;
 	}
 	skb = q->dequeue(q);
@@ -288,6 +297,12 @@ bulk:
 			try_bulk_dequeue_skb_slow(q, skb, packets);
 	}
 trace:
+	if (skb)
+		netif_txq_diag_event(txq, NETIF_TXQ_DIAG_DEQUEUED,
+				     qlen_before, READ_ONCE(q->q.qlen));
+	else if (qlen_before)
+		netif_txq_diag_event(txq, NETIF_TXQ_DIAG_DEQUEUE_EMPTY_BACKLOG,
+				     qlen_before, READ_ONCE(q->q.qlen));
 	trace_qdisc_dequeue(q, txq, *packets, skb);
 	return skb;
 }
@@ -328,8 +343,13 @@ bool sch_direct_xmit(struct sk_buff *skb, struct Qdisc *q,
 
 	if (likely(skb)) {
 		HARD_TX_LOCK(dev, txq, smp_processor_id());
-		if (!netif_xmit_frozen_or_stopped(txq))
+		if (!netif_xmit_frozen_or_stopped(txq)) {
 			skb = dev_hard_start_xmit(skb, dev, txq, &ret);
+		} else {
+			netif_txq_diag_event(txq, NETIF_TXQ_DIAG_XMIT_STOPPED,
+					     READ_ONCE(q->q.qlen),
+					     READ_ONCE(q->q.qlen));
+		}
 
 		HARD_TX_UNLOCK(dev, txq);
 	} else {
@@ -343,6 +363,10 @@ bool sch_direct_xmit(struct sk_buff *skb, struct Qdisc *q,
 
 	if (!dev_xmit_complete(ret)) {
 		/* Driver returned NETDEV_TX_BUSY - requeue skb */
+		if (ret == NETDEV_TX_BUSY)
+			netif_txq_diag_event(txq, NETIF_TXQ_DIAG_XMIT_BUSY,
+					     READ_ONCE(q->q.qlen),
+					     READ_ONCE(q->q.qlen));
 		if (unlikely(ret != NETDEV_TX_BUSY))
 			net_warn_ratelimited("BUG %s code %d qlen %d\n",
 					     dev->name, ret, q->q.qlen);
@@ -350,6 +374,15 @@ bool sch_direct_xmit(struct sk_buff *skb, struct Qdisc *q,
 		dev_requeue_skb(skb, q);
 		return false;
 	}
+
+	if (ret == NETDEV_TX_OK)
+		netif_txq_diag_event(txq, NETIF_TXQ_DIAG_XMIT_OK,
+				     READ_ONCE(q->q.qlen),
+				     READ_ONCE(q->q.qlen));
+	else if (ret < 0)
+		netif_txq_diag_event(txq, NETIF_TXQ_DIAG_XMIT_ERROR,
+				     READ_ONCE(q->q.qlen),
+				     READ_ONCE(q->q.qlen));
 
 	return true;
 }
@@ -382,6 +415,8 @@ static inline bool qdisc_restart(struct Qdisc *q, int *packets)
 	bool validate;
 
 	/* Dequeue packet */
+	netif_txq_diag_event(q->dev_queue, NETIF_TXQ_DIAG_RESTART,
+			     READ_ONCE(q->q.qlen), READ_ONCE(q->q.qlen));
 	skb = dequeue_skb(q, &validate, packets);
 	if (unlikely(!skb))
 		return false;
