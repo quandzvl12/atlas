@@ -435,6 +435,9 @@ void __qdisc_run(struct Qdisc *q)
 	int quota = READ_ONCE(dev_tx_weight);
 	int packets;
 
+	/* Count actual qdisc execution, including direct xmit and NET_TX paths. */
+	netif_txq_diag_qdisc_exec(q->dev_queue);
+
 	while (qdisc_restart(q, &packets)) {
 		/*
 		 * Ordered by possible occurrence: Postpone processing if

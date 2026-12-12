@@ -344,6 +344,21 @@ void netif_txq_diag_qdisc_run(struct netdev_queue *txq,
 }
 EXPORT_SYMBOL_GPL(netif_txq_diag_qdisc_run);
 
+void netif_txq_diag_qdisc_exec(struct netdev_queue *txq)
+{
+	struct netif_txq_diag_cpu *diag;
+	struct netif_txq_exec_stats *stats;
+	int index = netif_txq_diag_queue_index(txq);
+
+	if (index < 0)
+		return;
+
+	diag = this_cpu_ptr(&netif_txq_diag_stats);
+	stats = &diag->queue[index];
+	stats->qdisc_exec_runs++;
+}
+EXPORT_SYMBOL_GPL(netif_txq_diag_qdisc_exec);
+
 void netif_txq_diag_event(struct netdev_queue *txq,
 			  enum netif_txq_diag_event event,
 			  unsigned int qlen_before,
@@ -413,6 +428,7 @@ void netif_get_txq_exec_stats(unsigned int cpu, unsigned int txq,
 	stats->net_tx_action_runs = READ_ONCE(diag->net_tx_action_runs);
 	stats->qdisc_seen = READ_ONCE(src->qdisc_seen);
 	stats->qdisc_run_calls = READ_ONCE(src->qdisc_run_calls);
+	stats->qdisc_exec_runs = READ_ONCE(src->qdisc_exec_runs);
 	stats->qdisc_qlen_before_sum = READ_ONCE(src->qdisc_qlen_before_sum);
 	stats->qdisc_qlen_after_sum = READ_ONCE(src->qdisc_qlen_after_sum);
 	stats->restart_calls = READ_ONCE(src->restart_calls);

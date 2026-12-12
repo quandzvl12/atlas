@@ -308,10 +308,9 @@ uint slsi_sg_host_align_mask; /* TODO -- this needs to be resolved! */
  * This function deals with TX of data frames.
  * On success, skbs are properly FREED; on error skb is NO MORE freed.
  *
- * NOTE THAT currently ONLY the following set of err-codes will trigger
- * a REQUEUE and RETRY by upper layers in Kernel NetStack:
- *
- *  -ENOSPC
+ * On error, skb ownership remains with the caller. In the normal ndo_start_xmit
+ * path, slsi_net_hw_xmit_inner() frees the skb and returns the negative errno;
+ * it does not convert -ENOSPC into NETDEV_TX_BUSY or request a netstack retry.
  */
 int slsi_tx_data(struct slsi_dev *sdev, struct net_device *dev, struct sk_buff *skb)
 {
@@ -495,7 +494,7 @@ int slsi_tx_data(struct slsi_dev *sdev, struct net_device *dev, struct sk_buff *
 	peer = slsi_get_peer_from_mac(sdev, dev, eth_hdr(skb)->h_dest);
 	if (!peer) {
 		slsi_spinlock_unlock(&ndev_vif->peer_lock);
-		SLSI_NET_WARN(dev, "no peer record for " MACSTR ", drop Tx frame\n", MAC2STR(eth_hdr(skb)->h_dest));
+		SLSI_NET_WARN(dev, "tx-stage=peer-missing qmap=%u for " MACSTR ", drop Tx frame\n", MAC2STR(eth_hdr(skb)->h_dest));
 		if (original_skb)
 			consume_skb(skb);
 		return -EINVAL;
@@ -580,7 +579,7 @@ int slsi_tx_data(struct slsi_dev *sdev, struct net_device *dev, struct sk_buff *
 					  vif_index,
 					  peer_index);
 	if (ret < 0) {
-		SLSI_NET_WARN(dev, "no fcq (rc=%d qmap=%u peer_aid=%u queueset=%u ac=%u) for " MACSTR ", drop Tx frame\n",
+		SLSI_NET_WARN(dev, "tx-stage=fcq rc=%d qmap=%u peer_aid=%u queueset=%u ac=%u for " MACSTR ", drop Tx frame\n",
 			      ret, skb->queue_mapping, peer->aid, peer->queueset, tq,
 			      MAC2STR(eth_hdr(skb)->h_dest));
 		slsi_spinlock_unlock(&ndev_vif->peer_lock);
@@ -595,6 +594,9 @@ int slsi_tx_data(struct slsi_dev *sdev, struct net_device *dev, struct sk_buff *
 	slsi_traffic_mon_event_tx(sdev, dev, skb);
 	ret = scsc_wifi_transmit_frame(&sdev->hip4_inst, skb, false, vif_index, peer_index, slsi_frame_priority_to_ac_queue(skb->priority));
 	if (ret != NETDEV_TX_OK) {
+		SLSI_NET_WARN(dev, "tx-stage=hip4 rc=%d qmap=%u peer_aid=%u queueset=%u ac=%u\n",
+			      ret, skb_get_queue_mapping(skb), peer->aid, peer->queueset,
+			      slsi_frame_priority_to_ac_queue(skb->priority));
 		/* scsc_wifi_transmit_frame failed, decrement BoT counters */
 		scsc_wifi_fcq_receive_data(dev, &peer->data_qs, slsi_frame_priority_to_ac_queue(skb->priority),
 					   sdev,

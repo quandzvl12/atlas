@@ -1493,11 +1493,13 @@ static void slsi_txw_check(struct work_struct *work)
 
 				netif_get_txq_exec_stats(cpu, worst, &exec_stats);
 				if (exec_stats.net_tx_action_runs ||
-				    exec_stats.qdisc_run_calls) {
-					pr_err("slsi nettx-exec: wlan0 txq%d cpu%d action=%llu qdisc_run=%llu restart=%llu dequeue_stopped=%llu dequeue_empty_backlog=%llu dequeue_bad_txq=%llu dequeued=%llu xmit_stopped=%llu xmit_busy=%llu xmit_ok=%llu xmit_error=%llu qlen_before_sum=%llu qlen_after_sum=%llu last_before=%u last_after=%u\n",
+				    exec_stats.qdisc_run_calls ||
+				    exec_stats.qdisc_exec_runs) {
+					pr_err("slsi nettx-exec: wlan0 txq%d cpu%d action=%llu qdisc_run=%llu qdisc_exec=%llu restart=%llu dequeue_stopped=%llu dequeue_empty_backlog=%llu dequeue_bad_txq=%llu dequeued=%llu xmit_stopped=%llu xmit_busy=%llu xmit_ok=%llu xmit_error=%llu qlen_before_sum=%llu qlen_after_sum=%llu last_before=%u last_after=%u\n",
 					       worst, cpu,
 					       (unsigned long long)exec_stats.net_tx_action_runs,
 					       (unsigned long long)exec_stats.qdisc_run_calls,
+					       (unsigned long long)exec_stats.qdisc_exec_runs,
 					       (unsigned long long)exec_stats.restart_calls,
 					       (unsigned long long)exec_stats.dequeue_stopped,
 					       (unsigned long long)exec_stats.dequeue_empty_backlog,
@@ -2434,6 +2436,8 @@ static void slsi_netif_tcp_ack_suppression_timeout(unsigned long data)
 			kfree_skb(skb);
 		} else {
 			ndev_vif->tcp_ack_stats.tack_dropped++;
+			/* slsi_tx_data() leaves the skb with this caller on every error. */
+			kfree_skb(skb);
 		}
 	}
 	slsi_spinlock_unlock(&ndev_vif->tcp_ack_lock);

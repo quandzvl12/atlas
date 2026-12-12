@@ -3194,6 +3194,7 @@ struct netif_txq_exec_stats {
 	u64 net_tx_action_runs;
 	u64 qdisc_seen;
 	u64 qdisc_run_calls;
+	u64 qdisc_exec_runs;
 	u64 qdisc_qlen_before_sum;
 	u64 qdisc_qlen_after_sum;
 	u64 restart_calls;
@@ -3213,6 +3214,7 @@ void netif_txq_diag_net_tx_action(void);
 void netif_txq_diag_qdisc_run(struct netdev_queue *txq,
 			      unsigned int qlen_before,
 			      unsigned int qlen_after);
+void netif_txq_diag_qdisc_exec(struct netdev_queue *txq);
 void netif_txq_diag_event(struct netdev_queue *txq,
 			  enum netif_txq_diag_event event,
 			  unsigned int qlen_before,
