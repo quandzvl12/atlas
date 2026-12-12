@@ -5,6 +5,7 @@
  ****************************************************************************/
 
 #include <linux/netdevice.h>
+#include <linux/cpu.h>
 #include <linux/etherdevice.h>
 #include <linux/rtnetlink.h>
 #include <net/sch_generic.h>
@@ -1381,6 +1382,7 @@ static void slsi_txw_check(struct work_struct *work)
 
 	if (dev) {
 		int i, worst = -1;
+		int cpu;
 		int n = min_t(int, dev->num_tx_queues, SLSI_TXW_MAXQ);
 		unsigned int worst_qlen = 0;
 		bool report = false;
@@ -1480,6 +1482,37 @@ static void slsi_txw_check(struct work_struct *work)
 			       (now - atomic64_read(&slsi_txw_in_ns)) / NSEC_PER_MSEC,
 			       (now - atomic64_read(&slsi_txw_out_ns)) / NSEC_PER_MSEC,
 			       slsi_txw_comm, pid);
+
+			/*
+			 * Snapshot actual NET_TX/qdisc execution on each CPU.
+			 * Counters are cumulative since boot; userspace correlates
+			 * deltas between reports with qlen and the recovery kicks.
+			 */
+			for_each_possible_cpu(cpu) {
+				struct netif_txq_exec_stats exec_stats;
+
+				netif_get_txq_exec_stats(cpu, worst, &exec_stats);
+				if (exec_stats.net_tx_action_runs ||
+				    exec_stats.qdisc_run_calls) {
+					pr_err("slsi nettx-exec: wlan0 txq%d cpu%d action=%llu qdisc_run=%llu restart=%llu dequeue_stopped=%llu dequeue_empty_backlog=%llu dequeue_bad_txq=%llu dequeued=%llu xmit_stopped=%llu xmit_busy=%llu xmit_ok=%llu xmit_error=%llu qlen_before_sum=%llu qlen_after_sum=%llu last_before=%u last_after=%u\\n",
+					       worst, cpu,
+					       (unsigned long long)exec_stats.net_tx_action_runs,
+					       (unsigned long long)exec_stats.qdisc_run_calls,
+					       (unsigned long long)exec_stats.restart_calls,
+					       (unsigned long long)exec_stats.dequeue_stopped,
+					       (unsigned long long)exec_stats.dequeue_empty_backlog,
+					       (unsigned long long)exec_stats.dequeue_bad_txq,
+					       (unsigned long long)exec_stats.packets_dequeued,
+					       (unsigned long long)exec_stats.xmit_stopped,
+					       (unsigned long long)exec_stats.xmit_busy,
+					       (unsigned long long)exec_stats.xmit_ok,
+					       (unsigned long long)exec_stats.xmit_error,
+					       (unsigned long long)exec_stats.qdisc_qlen_before_sum,
+					       (unsigned long long)exec_stats.qdisc_qlen_after_sum,
+					       exec_stats.last_qlen_before,
+					       exec_stats.last_qlen_after);
+				}
+			}
 			if (depth > 0 && pid > 0) {
 				t = pid_task(find_vpid(pid), PIDTYPE_PID);
 				if (t)
