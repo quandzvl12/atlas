@@ -3175,6 +3175,51 @@ void __netif_schedule(struct Qdisc *q);
 void netif_schedule_queue(struct netdev_queue *txq);
 int netif_kick_scheduled_queue(struct netdev_queue *txq);
 
+/* Focused, read-only TX-path diagnostics for the wlan0 qdisc hand-off. */
+#define NETIF_TXQ_DIAG_MAX_QUEUES 16
+
+enum netif_txq_diag_event {
+	NETIF_TXQ_DIAG_RESTART = 0,
+	NETIF_TXQ_DIAG_DEQUEUE_STOPPED,
+	NETIF_TXQ_DIAG_DEQUEUE_BAD_TXQ,
+	NETIF_TXQ_DIAG_DEQUEUE_EMPTY_BACKLOG,
+	NETIF_TXQ_DIAG_DEQUEUED,
+	NETIF_TXQ_DIAG_XMIT_STOPPED,
+	NETIF_TXQ_DIAG_XMIT_BUSY,
+	NETIF_TXQ_DIAG_XMIT_OK,
+	NETIF_TXQ_DIAG_XMIT_ERROR,
+};
+
+struct netif_txq_exec_stats {
+	u64 net_tx_action_runs;
+	u64 qdisc_seen;
+	u64 qdisc_run_calls;
+	u64 qdisc_qlen_before_sum;
+	u64 qdisc_qlen_after_sum;
+	u64 restart_calls;
+	u64 dequeue_stopped;
+	u64 dequeue_bad_txq;
+	u64 dequeue_empty_backlog;
+	u64 packets_dequeued;
+	u64 xmit_stopped;
+	u64 xmit_busy;
+	u64 xmit_ok;
+	u64 xmit_error;
+	u32 last_qlen_before;
+	u32 last_qlen_after;
+};
+
+void netif_txq_diag_net_tx_action(void);
+void netif_txq_diag_qdisc_run(struct netdev_queue *txq,
+			      unsigned int qlen_before,
+			      unsigned int qlen_after);
+void netif_txq_diag_event(struct netdev_queue *txq,
+			  enum netif_txq_diag_event event,
+			  unsigned int qlen_before,
+			  unsigned int qlen_after);
+void netif_get_txq_exec_stats(unsigned int cpu, unsigned int txq,
+			      struct netif_txq_exec_stats *stats);
+
 static inline void netif_tx_schedule_all(struct net_device *dev)
 {
 	unsigned int i;
