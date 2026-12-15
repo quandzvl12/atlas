@@ -5,6 +5,7 @@
  *****************************************************************************/
 
 #include <linux/sched.h>
+#include <linux/smp.h>
 
 #include "scsc_wifi_fcq.h"
 #include "debug.h"
