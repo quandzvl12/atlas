@@ -616,8 +616,6 @@ static void hip4_dump_dbg(struct slsi_hip4 *hip, struct mbulk *m, struct sk_buff
 /* Transform skb to mbulk (fapi_signal + payload) */
 static struct mbulk *hip4_skb_to_mbulk(struct hip4_priv *hip, struct sk_buff *skb, bool ctrl_packet, mbulk_colour colour, const char **fail_stage)
 {
-	if (fail_stage)
-		*fail_stage = "unknown";
 	struct mbulk        *m = NULL;
 	void                *sig = NULL, *b_data = NULL;
 	size_t              payload = 0;
@@ -630,6 +628,9 @@ static struct mbulk *hip4_skb_to_mbulk(struct hip4_priv *hip, struct sk_buff *sk
 	u32                 offset;
 	u8                  i;
 #endif
+
+	if (fail_stage)
+		*fail_stage = "unknown";
 
 	payload = skb->len - cb->sig_length;
 
