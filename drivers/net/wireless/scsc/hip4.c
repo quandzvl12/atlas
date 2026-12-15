@@ -614,8 +614,10 @@ static void hip4_dump_dbg(struct slsi_hip4 *hip, struct mbulk *m, struct sk_buff
 }
 
 /* Transform skb to mbulk (fapi_signal + payload) */
-static struct mbulk *hip4_skb_to_mbulk(struct hip4_priv *hip, struct sk_buff *skb, bool ctrl_packet, mbulk_colour colour)
+static struct mbulk *hip4_skb_to_mbulk(struct hip4_priv *hip, struct sk_buff *skb, bool ctrl_packet, mbulk_colour colour, const char **fail_stage)
 {
+	if (fail_stage)
+		*fail_stage = "unknown";
 	struct mbulk        *m = NULL;
 	void                *sig = NULL, *b_data = NULL;
 	size_t              payload = 0;
@@ -640,20 +642,31 @@ static struct mbulk *hip4_skb_to_mbulk(struct hip4_priv *hip, struct sk_buff *sk
 		/* If signal include payload, add headroom and tailroom */
 		m = mbulk_with_signal_alloc_by_pool(pool_id, colour, clas, cb->sig_length + 4,
 						    payload + headroom + tailroom);
-		if (!m)
+		if (!m) {
+			if (fail_stage)
+				*fail_stage = "payload_mbulk_alloc";
 			return NULL;
-		if (!mbulk_reserve_head(m, headroom))
+		}
+		if (!mbulk_reserve_head(m, headroom)) {
+			if (fail_stage)
+				*fail_stage = "reserve_head";
 			return NULL;
+		}
 	} else {
 		/* If it is only a signal do not add headroom */
 		m = mbulk_with_signal_alloc_by_pool(pool_id, colour, clas, cb->sig_length + 4, 0);
-		if (!m)
+		if (!m) {
+			if (fail_stage)
+				*fail_stage = "signal_mbulk_alloc";
 			return NULL;
+		}
 	}
 
 	/* Get signal handler */
 	sig = mbulk_get_signal(m);
 	if (!sig) {
+		if (fail_stage)
+			*fail_stage = "get_signal";
 		SLSI_ERR_NODEV("no sig in mbulk\n");
 		mbulk_free_virt_host(m);
 		return NULL;
@@ -669,6 +682,8 @@ static struct mbulk *hip4_skb_to_mbulk(struct hip4_priv *hip, struct sk_buff *sk
 		/* Get head pointer */
 		b_data = mbulk_dat_rw(m);
 		if (!b_data) {
+			if (fail_stage)
+				*fail_stage = "payload_data_pointer";
 			SLSI_ERR_NODEV("head pointer is NULL\n");
 			mbulk_free_virt_host(m);
 			return NULL;
@@ -2292,6 +2307,7 @@ int hip4_init(struct slsi_hip4 *hip)
 	SLSI_INFO_NODEV("HIP4_WLAN_TOTAL_MEM (%d)\n", HIP4_WLAN_TOTAL_MEM);
 	SLSI_INFO_NODEV("HIP4_DAT_SLOTS (%d)\n", HIP4_DAT_SLOTS);
 	SLSI_INFO_NODEV("HIP4_CTL_SLOTS (%d)\n", HIP4_CTL_SLOTS);
+	SLSI_INFO_NODEV("ATLAS_WIFI_DIAG_MARKER=FCQ_HIP4_V1\n");
 #ifdef CONFIG_SCSC_WLAN_DEBUG
 	memset(&hip->hip_priv->stats, 0, sizeof(hip->hip_priv->stats));
 	hip->hip_priv->stats.start = ktime_get();
@@ -2661,6 +2677,10 @@ int scsc_wifi_transmit_frame(struct slsi_hip4 *hip, struct sk_buff *skb, bool ct
 	mbulk_colour              colour = 0;
 	struct slsi_dev           *sdev = container_of(hip, struct slsi_dev, hip4_inst);
 	struct fapi_signal_header *fapi_header;
+	const char              *mbulk_fail_stage = "not_called";
+	enum hip4_hip_q_conf     fh_queue;
+	u8                        fh_widx, fh_ridx;
+	int                       size_valid;
 	int                       ret = 0;
 
 	if (!hip || !sdev || !sdev->service || !skb || !hip->hip_priv)
@@ -2691,17 +2711,24 @@ int scsc_wifi_transmit_frame(struct slsi_hip4 *hip, struct sk_buff *skb, bool ct
 	if (fapi_is_ma(skb))
 		SLSI_MBULK_COLOUR_SET(colour, vif_index, peer_index, priority);
 
-	m = hip4_skb_to_mbulk(hip->hip_priv, skb, ctrl_packet, colour);
+	m = hip4_skb_to_mbulk(hip->hip_priv, skb, ctrl_packet, colour, &mbulk_fail_stage);
 	if (!m) {
 		SCSC_HIP4_SAMPLER_MFULL(hip->hip_priv->minor);
-		if (!slsi_hip_validatesize(skb, ctrl_packet, 
-					   hip->hip_priv->unidat_req_headroom + hip->hip_priv->unidat_req_tailroom)) {
+		size_valid = slsi_hip_validatesize(skb, ctrl_packet,
+						   hip->hip_priv->unidat_req_headroom + hip->hip_priv->unidat_req_tailroom);
+		if (!size_valid) {
 			ret = -ENOSPC;
 			SLSI_ERR_NODEV("mbulk is NULL\n");
 		} else {
 			ret = -EINVAL;
 			SLSI_ERR_NODEV("High payload length\n");
 		}
+		SLSI_ERR_NODEV("hip4-tx-fail: stage=mbulk_build detail=%s size_valid=%d ctrl=%u qmap=%u vif=%u peer=%u ac=%u skb_len=%u sig_len=%u payload_len=%u signal=0x%x rc=%d\n",
+			       mbulk_fail_stage, size_valid, ctrl_packet,
+			       skb_get_queue_mapping(skb), vif_index, peer_index, priority,
+			       skb->len, slsi_skb_cb_get(skb)->sig_length,
+			       skb->len - slsi_skb_cb_get(skb)->sig_length,
+			       fapi_get_sigid(skb), ret);
 		goto error;
 	}
 
@@ -2709,14 +2736,25 @@ int scsc_wifi_transmit_frame(struct slsi_hip4 *hip, struct sk_buff *skb, bool ct
 		mbulk_free_virt_host(m);
 		ret = -EFAULT;
 		SLSI_ERR_NODEV("Incorrect reference memory\n");
+		SLSI_ERR_NODEV("hip4-tx-fail: stage=mif_ptr_to_addr ctrl=%u qmap=%u vif=%u peer=%u ac=%u skb_len=%u signal=0x%x rc=%d\n",
+			       ctrl_packet, skb_get_queue_mapping(skb), vif_index, peer_index,
+			       priority, skb->len, fapi_get_sigid(skb), ret);
 		goto error;
 	}
 
-	if (hip4_q_add_signal(hip, ctrl_packet ? HIP4_MIF_Q_FH_CTRL : HIP4_MIF_Q_FH_DAT, offset, service)) {
-		SCSC_HIP4_SAMPLER_QFULL(hip->hip_priv->minor, ctrl_packet ? HIP4_MIF_Q_FH_CTRL : HIP4_MIF_Q_FH_DAT);
+	fh_queue = ctrl_packet ? HIP4_MIF_Q_FH_CTRL : HIP4_MIF_Q_FH_DAT;
+	if (hip4_q_add_signal(hip, fh_queue, offset, service)) {
+		SCSC_HIP4_SAMPLER_QFULL(hip->hip_priv->minor, fh_queue);
+		fh_widx = hip4_read_index(hip, fh_queue, widx);
+		fh_ridx = hip4_read_index(hip, fh_queue, ridx);
 		mbulk_free_virt_host(m);
 		ret = -ENOSPC;
 		SLSI_ERR_NODEV("No space\n");
+		SLSI_ERR_NODEV("hip4-tx-fail: stage=fh_ring_full queue=%u widx=%u ridx=%u depth=%u usable_slots=%u ctrl=%u qmap=%u vif=%u peer=%u ac=%u skb_len=%u signal=0x%x rc=%d\n",
+			       fh_queue, fh_widx, fh_ridx,
+			       (fh_widx - fh_ridx) & (MAX_NUM - 1), MAX_NUM - 1,
+			       ctrl_packet, skb_get_queue_mapping(skb), vif_index, peer_index,
+			       priority, skb->len, fapi_get_sigid(skb), ret);
 		goto error;
 	}
 
