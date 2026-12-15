@@ -4,6 +4,8 @@
  *
  *****************************************************************************/
 
+#include <linux/sched.h>
+
 #include "scsc_wifi_fcq.h"
 #include "debug.h"
 #include "dev.h"
@@ -280,11 +282,19 @@ void scsc_wifi_fcq_recover_queue(struct net_device *dev, struct slsi_dev *sdev, 
 	struct scsc_wifi_fcq_q_header *q;
 	struct hip4_priv *hip;
 	int i, qcod;
+	bool matched = false;
 
 	if (!dev || !sdev || !sdev->hip4_inst.hip_priv)
 		return;
 	hip = sdev->hip4_inst.hip_priv;
 
+	/*
+	 * Keep this path observational only. Normal FCQ TX/confirm paths acquire
+	 * qs->cp_lock before peers_cache_lock (and cp_lock before gbot_lock).
+	 * Taking cp_lock while holding peers_cache_lock here would invert that
+	 * order. The following atomic reads are intentionally separate snapshots,
+	 * not a coherent credit transaction.
+	 */
 	spin_lock_bh(&peers_cache_lock);
 	list_for_each_entry_safe(pc_node, next, &peers_cache_list, list) {
 		if (pc_node->dev != dev || !pc_node->qs)
@@ -294,6 +304,7 @@ void scsc_wifi_fcq_recover_queue(struct net_device *dev, struct slsi_dev *sdev, 
 			q = &qs->ac_q[i].head;
 			if (q->netif_queue_id != txqueue)
 				continue;
+			matched = true;
 
 			SLSI_ERR_NODEV("fcq stall: netq %u vif %d peer %d ac %d stopped %d pause %d | g %d/%d act %d | s %d/%d act %d | q %d/%d act %d\n",
 				       txqueue, pc_node->vif, pc_node->peer_index, i,
@@ -301,10 +312,20 @@ void scsc_wifi_fcq_recover_queue(struct net_device *dev, struct slsi_dev *sdev, 
 				       atomic_read(&hip->gcod), atomic_read(&hip->gmod), atomic_read(&hip->gactive),
 				       atomic_read(&qs->scod), atomic_read(&qs->smod), atomic_read(&qs->active),
 				       atomic_read(&q->qcod), atomic_read(&q->qmod), atomic_read(&q->active));
+			SLSI_ERR_NODEV("fcq-recover: phase=before netq=%u vif=%d peer=%d ac=%d pid=%d cpu=%u stopped=%d pause=%d qcod=%d qmod=%d qactive=%d scod=%d smod=%d sactive=%d gcod=%d gmod=%d gactive=%d\n",
+				       txqueue, pc_node->vif, pc_node->peer_index, i,
+				       current->pid, raw_smp_processor_id(),
+				       __netif_subqueue_stopped(dev, txqueue), is_in_pause(sdev),
+				       atomic_read(&q->qcod), atomic_read(&q->qmod), atomic_read(&q->active),
+				       atomic_read(&qs->scod), atomic_read(&qs->smod), atomic_read(&qs->active),
+				       atomic_read(&hip->gcod), atomic_read(&hip->gmod), atomic_read(&hip->gactive));
 
-			/* Not stopped by flow control: the stall is elsewhere, only report it */
-			if (!__netif_subqueue_stopped(dev, txqueue) || is_in_pause(sdev))
+			/* Not stopped by flow control: the stall is elsewhere, only report it. */
+			if (!__netif_subqueue_stopped(dev, txqueue) || is_in_pause(sdev)) {
+				SLSI_ERR_NODEV("fcq-recover: phase=skip netq=%u stopped=%d pause=%d\n",
+					       txqueue, __netif_subqueue_stopped(dev, txqueue), is_in_pause(sdev));
 				goto out;
+			}
 
 			/* Release the credits this queue is holding in every domain */
 			qcod = atomic_read(&q->qcod);
@@ -333,10 +354,19 @@ void scsc_wifi_fcq_recover_queue(struct net_device *dev, struct slsi_dev *sdev, 
 				q->stats.netq_resumes++;
 				SLSI_ERR_NODEV("fcq stall: netq %u woken, released %d credits\n", txqueue, qcod);
 			}
+			SLSI_ERR_NODEV("fcq-recover: phase=after netq=%u vif=%d peer=%d ac=%d released=%d stopped=%d qcod=%d qmod=%d qactive=%d scod=%d smod=%d sactive=%d gcod=%d gmod=%d gactive=%d\n",
+				       txqueue, pc_node->vif, pc_node->peer_index, i, qcod,
+				       __netif_subqueue_stopped(dev, txqueue),
+				       atomic_read(&q->qcod), atomic_read(&q->qmod), atomic_read(&q->active),
+				       atomic_read(&qs->scod), atomic_read(&qs->smod), atomic_read(&qs->active),
+				       atomic_read(&hip->gcod), atomic_read(&hip->gmod), atomic_read(&hip->gactive));
 			goto out;
 		}
 	}
 out:
+	if (!matched)
+		SLSI_ERR_NODEV("fcq-recover: phase=no_match netq=%u pid=%d cpu=%u\n",
+			       txqueue, current->pid, raw_smp_processor_id());
 	spin_unlock_bh(&peers_cache_lock);
 }
 
